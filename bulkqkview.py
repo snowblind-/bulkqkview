@@ -805,6 +805,17 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "-c", "--concurrency",
+        metavar="N",
+        type=int,
+        default=1,
+        help=(
+            "Maximum number of devices (or uploads in --upload-only mode) to "
+            "process simultaneously (default: 1 — sequential).  Increase to "
+            "speed up large batches, e.g. -c 5 to process five devices at once."
+        ),
+    )
+    parser.add_argument(
         "-v", "--verbose",
         action="store_true",
         help="Enable debug logging",
@@ -923,6 +934,12 @@ def build_proxy(args: argparse.Namespace) -> tuple[str | None, aiohttp.BasicAuth
 # Upload-only mode
 # ---------------------------------------------------------------------------
 
+async def _bounded(sem: asyncio.Semaphore, coro):
+    """Run *coro* while holding *sem*, enforcing the concurrency limit."""
+    async with sem:
+        return await coro
+
+
 # File extensions recognised as qkview archives
 _QKVIEW_GLOBS = ["*.tar.qkview", "*.qkview"]
 
@@ -933,12 +950,13 @@ async def upload_only_mode(output_dir: Path,
                             description: str,
                             support_case: str,
                             proxy: str | None = None,
-                            proxy_auth: aiohttp.BasicAuth | None = None) -> list[dict]:
+                            proxy_auth: aiohttp.BasicAuth | None = None,
+                            concurrency: int = 1) -> list[dict]:
     """Discover and upload all qkview files found in *output_dir* to iHealth.
 
     Scans *output_dir* for files matching ``*.tar.qkview`` and ``*.qkview``
     (deduplicated so that ``*.tar.qkview`` files aren't counted twice), then
-    uploads each concurrently.
+    uploads up to *concurrency* files simultaneously.
 
     *proxy* / *proxy_auth* are forwarded to every :func:`upload_to_ihealth` call.
 
@@ -964,9 +982,10 @@ async def upload_only_mode(output_dir: Path,
         size_mb = f.stat().st_size / (1024 * 1024)
         log.info(f"[upload-only]   {f.name}  ({size_mb:.1f} MiB)")
 
+    sem = asyncio.Semaphore(concurrency)
     upload_tasks = [
-        upload_to_ihealth(f, client_id, client_secret, description, support_case,
-                          proxy=proxy, proxy_auth=proxy_auth)
+        _bounded(sem, upload_to_ihealth(f, client_id, client_secret, description,
+                                         support_case, proxy=proxy, proxy_auth=proxy_auth))
         for f in qkview_files
     ]
     raw = await asyncio.gather(*upload_tasks, return_exceptions=True)
@@ -993,6 +1012,10 @@ async def main() -> int:
 
     resolve_credentials(args)
 
+    if args.concurrency < 1:
+        log.error("--concurrency must be 1 or greater.")
+        return 1
+
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1003,6 +1026,7 @@ async def main() -> int:
     # ------------------------------------------------------------------ #
     if args.upload_only:
         log.info(f"[upload-only] Scanning for qkview files in: {output_dir.resolve()}")
+        log.info(f"[upload-only] Concurrent uploads: {args.concurrency}")
         results = await upload_only_mode(
             output_dir=output_dir,
             client_id=args.ihealth_client_id,
@@ -1011,6 +1035,7 @@ async def main() -> int:
             support_case=args.case,
             proxy=proxy_url,
             proxy_auth=proxy_auth,
+            concurrency=args.concurrency,
         )
 
         if not results:
@@ -1048,12 +1073,17 @@ async def main() -> int:
 
     log.info(f"Processing {len(devices)} device(s): {', '.join(devices)}")
     log.info(f"qkview files will be saved to: {output_dir.resolve()}")
+    log.info(
+        f"Concurrency: {args.concurrency} "
+        f"({'sequential' if args.concurrency == 1 else f'up to {args.concurrency} devices at once'})"
+    )
 
-    # Run all devices concurrently.
+    # Semaphore caps how many devices run simultaneously.
     # iHealth authentication happens inside each device task, after its
     # qkview has been generated and downloaded.
+    sem = asyncio.Semaphore(args.concurrency)
     tasks = [
-        process_device(
+        _bounded(sem, process_device(
             host=host,
             username=args.username,
             password=args.password,
@@ -1064,7 +1094,7 @@ async def main() -> int:
             output_dir=str(output_dir),
             proxy=proxy_url,
             proxy_auth=proxy_auth,
-        )
+        ))
         for host in devices
     ]
     results = await asyncio.gather(*tasks)
