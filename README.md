@@ -18,7 +18,10 @@ single command.
 5. [Usage](#usage)
    - [Single Device](#single-device)
    - [Multiple Devices from a File](#multiple-devices-from-a-file)
+   - [Collect-Only Mode](#collect-only-mode)
    - [Upload-Only Mode](#upload-only-mode)
+   - [Waiting for Low CPU Before Generating](#waiting-for-low-cpu-before-generating)
+   - [Move Completed Files Aside](#move-completed-files-aside)
    - [Interactive Credential Prompting](#interactive-credential-prompting)
    - [Proxy Configuration](#proxy-configuration)
 6. [All Command-Line Options](#all-command-line-options)
@@ -209,14 +212,37 @@ bigip-dr.example.com
 All devices are processed **concurrently**. Each device generates, downloads,
 and uploads its qkview independently.
 
+### Collect-Only Mode
+
+Generate and download qkviews from one or more BIG-IP devices **without**
+uploading anything to iHealth. Useful for:
+
+- Staging qkviews for later review before they're sent to F5
+- Splitting collection and upload across different machines or times (e.g.
+  collect from a management host with BIG-IP access, upload later from a
+  host that has internet access to iHealth)
+
+```bash
+# Collect from a single device
+python3 bulkqkview.py --collect-only -t 192.168.1.1 -u admin -p MyPassword \
+    --directory /var/qkviews
+
+# Collect from a file of devices
+python3 bulkqkview.py --collect-only -f devices.txt -u admin \
+    --directory /var/qkviews
+```
+
+iHealth credentials (`--ihealth-client-id`, `--ihealth-client-secret`) are
+**not required** in collect-only mode, since no upload happens.
+
 ### Upload-Only Mode
 
 Skip BIG-IP connection entirely. Upload every `*.tar.qkview` file already
 present in the output directory to iHealth. Useful for:
 
 - Retrying a failed iHealth upload without re-generating the qkview
-- Uploading qkviews collected by another process or transferred from another
-  host
+- Uploading qkviews collected by another process, by `--collect-only`, or
+  transferred from another host
 
 ```bash
 # Upload *.tar.qkview files in the current directory
@@ -225,7 +251,7 @@ python3 bulkqkview.py --upload-only \
     --ihealth-client-secret MyClientSecret
 
 # Upload from a specific directory, attach a support case
-python3 bulkqkview.py --upload-only -o /var/qkviews \
+python3 bulkqkview.py --upload-only --directory /var/qkviews \
     --ihealth-client-id abcd1234 \
     --ihealth-client-secret MyClientSecret \
     --case C12345678
@@ -233,6 +259,69 @@ python3 bulkqkview.py --upload-only -o /var/qkviews \
 
 BIG-IP credentials (`-u`, `-p`) and device target (`-t`, `-f`) are **not
 required** in upload-only mode.
+
+`--directory` is an alias for `-o`/`--output-dir` — use whichever reads
+better; they set the same value.
+
+#### Two-phase workflow (collect now, upload later)
+
+```bash
+python3 bulkqkview.py --collect-only -f devices.txt -u admin \
+    --directory /shared/qkviews
+
+python3 bulkqkview.py --upload-only --directory /shared/qkviews \
+    --ihealth-client-id abcd1234 --ihealth-client-secret MyClientSecret
+```
+
+### Waiting for Low CPU Before Generating
+
+Use `--max-cpu PCT` to only generate a qkview once the device's 5-minute
+average CPU utilization is below `PCT`%. Useful for avoiding the added load
+of qkview generation on a device that's already under heavy load.
+
+```bash
+python3 bulkqkview.py -t 192.168.1.1 -u admin -p MyPassword \
+    --ihealth-client-id abcd1234 --ihealth-client-secret MyClientSecret \
+    --max-cpu 30
+```
+
+How it works:
+
+- Queries `GET /mgmt/tm/sys/cpu` (the same data behind `tmsh show sys cpu`)
+  and averages the per-core `fiveMinAvgRatio` figures to get a single
+  system-wide 5-minute average utilization percentage.
+- If that figure is already below `PCT`, qkview generation starts
+  immediately.
+- Otherwise it re-checks every 30 seconds, for up to 30 minutes. If CPU is
+  still at or above the threshold after 30 minutes, that device is marked
+  failed (other devices in the same run are unaffected).
+- Runs once per device, right after connecting and before generating the
+  qkview — it does **not** re-check during generation or download.
+
+`--max-cpu` is not valid with `--upload-only`, since that mode never
+connects to a BIG-IP.
+
+### Move Completed Files Aside
+
+Use `--move-when-complete` together with `--completed-directory NAME` to
+move each qkview file into a `NAME` subdirectory (created automatically
+under wherever the file currently lives) right after it's successfully
+uploaded to iHealth. This keeps the working directory limited to files that
+still need uploading — handy when re-running `--upload-only` repeatedly.
+
+```bash
+python3 bulkqkview.py --upload-only --directory /shared/qkviews \
+    --ihealth-client-id abcd1234 --ihealth-client-secret MyClientSecret \
+    --move-when-complete --completed-directory uploaded
+```
+
+Notes:
+
+- `--completed-directory` is **required** whenever `--move-when-complete`
+  is set; the script errors out at startup if it's missing.
+- `--move-when-complete` is **not valid** with `--collect-only`, since that
+  mode never uploads anything (the script errors out at startup).
+- Works in both normal (full pipeline) mode and `--upload-only` mode.
 
 ### Interactive Credential Prompting
 
@@ -280,7 +369,7 @@ python3 bulkqkview.py -t 192.168.1.1 -u admin \
     --proxy-pass proxypass
 
 # Upload-only with proxy
-python3 bulkqkview.py --upload-only -o /var/qkviews \
+python3 bulkqkview.py --upload-only --directory /var/qkviews \
     --ihealth-client-id abcd1234 --ihealth-client-secret MyClientSecret \
     --proxy-host proxy.corp.com:3128
 ```
@@ -290,14 +379,16 @@ python3 bulkqkview.py --upload-only -o /var/qkviews \
 ## All Command-Line Options
 
 ```
-usage: bulkqkview.py [-h] (-t HOST | -f FILE | --upload-only)
+usage: bulkqkview.py [-h] [-t HOST | -f FILE]
                      [-u USERNAME] [-p PASSWORD]
                      [--ihealth-client-id CLIENT_ID]
                      [--ihealth-client-secret CLIENT_SECRET]
                      [--description TEXT] [--case CASE_NUM]
                      [--proxy-host HOST[:PORT]] [--proxy-port PORT]
                      [--proxy-user USER] [--proxy-pass PASS]
-                     [-o DIR] [-v]
+                     [-o DIR] [--collect-only | --upload-only]
+                     [-c N] [-v] [--max-cpu PCT]
+                     [--move-when-complete] [--completed-directory DIR]
 ```
 
 ### Device targeting (mutually exclusive)
@@ -306,7 +397,13 @@ usage: bulkqkview.py [-h] (-t HOST | -f FILE | --upload-only)
 |---|---|
 | `-t HOST` / `--target HOST` | Single BIG-IP IP address or hostname |
 | `-f FILE` / `--file FILE` | Text file of BIG-IP targets, one per line |
-| `--upload-only` | Skip generation/download; upload `*.tar.qkview` files from `-o` |
+
+### Mode selection (mutually exclusive)
+
+| Option | Description |
+|---|---|
+| `--collect-only` | Generate + download qkviews into `--directory`; skip iHealth upload. iHealth credentials not required. |
+| `--upload-only` | Skip generation/download; upload `*.tar.qkview` files from `--directory`. BIG-IP credentials and `-t`/`-f` not required. |
 
 ### BIG-IP credentials
 
@@ -342,8 +439,22 @@ usage: bulkqkview.py [-h] (-t HOST | -f FILE | --upload-only)
 
 | Option | Default | Description |
 |---|---|---|
-| `-o DIR` / `--output-dir DIR` | `.` | Directory for downloaded files; also scanned by `--upload-only` |
+| `-o DIR` / `--output-dir DIR` / `--directory DIR` | `.` | Directory for downloaded files (normal / `--collect-only`); also scanned by `--upload-only` |
+| `-c N` / `--concurrency N` | `1` | Max devices (or uploads in `--upload-only`) processed simultaneously |
 | `-v` / `--verbose` | off | Enable debug logging (prints raw HTTP bodies, task JSON, etc.) |
+
+### Pre-generation CPU gate
+
+| Option | Default | Description |
+|---|---|---|
+| `--max-cpu PCT` | *(none)* | Wait until 5-minute average CPU is below `PCT` (0-100) before generating a qkview. Polls every 30s, up to 30 minutes. Not valid with `--upload-only`. |
+
+### Post-upload housekeeping
+
+| Option | Default | Description |
+|---|---|---|
+| `--move-when-complete` | off | Move each qkview into `--completed-directory` after a successful iHealth upload. Requires `--completed-directory`; invalid with `--collect-only`. |
+| `--completed-directory DIR` | *(none)* | Subdirectory name (created under the qkview's own directory) to move completed files into. Required when `--move-when-complete` is set. |
 
 ---
 
